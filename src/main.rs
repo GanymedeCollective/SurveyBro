@@ -488,7 +488,6 @@ struct Handler {
 
 impl Handler {
     async fn start_poll(&self, ctx: &Context, form: &ModalInteraction) -> BoxResult<()> {
-        // TODO: maybe only allow this command for people who can manage roles?
         let refuse = |text: String| {
             let msg = message(text).ephemeral(true);
             form.create_response(&ctx.http, CreateInteractionResponse::Message(msg))
@@ -650,9 +649,12 @@ impl Handler {
 #[async_trait]
 impl EventHandler for Handler {
     async fn ready(&self, ctx: Context, ready: Ready) {
-        let cmd = CreateCommand::new("poll").description(
-            "Create a poll, optionally giving a role to people who pick certain answers",
-        );
+        let cmd = CreateCommand::new("poll")
+            .description(
+                "Create a poll, optionally giving a role to people who pick certain answers",
+            )
+            .contexts(vec![InteractionContext::Guild])
+            .default_member_permissions(Permissions::MANAGE_ROLES);
         match Command::create_global_command(&ctx.http, cmd).await {
             Ok(_) => println!("{} ready, /poll registered", ready.user.name),
             Err(e) => eprintln!("failed to register /poll: {e}"),
