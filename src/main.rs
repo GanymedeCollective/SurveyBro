@@ -26,6 +26,7 @@ struct Poll {
     guild: GuildId,
     question: String,
     role: Option<String>,
+    dm: Option<(ChannelId, MessageId)>,
     closes_at: i64, // unix seconds
     answers: Vec<Answer>,
     votes: HashMap<String, i32>, // voter's user id -> index into `answers`
@@ -502,6 +503,16 @@ async fn finish_close(http: &Http, polls: &Collection<Poll>, mut poll: Poll) -> 
     channel.send_message(http, announce).await?;
 
     polls.delete_one(doc! { "_id": id }).await?;
+
+    if let Some((dm, msg)) = poll.dm {
+        let edit = EditMessage::new()
+            .content("Poll closed.")
+            .components(vec![]);
+        if let Err(e) = dm.edit_message(http, msg, edit).await {
+            eprintln!("could not update the creator's DM for poll {id}: {e}")
+        }
+    }
+
     Ok(())
 }
 
@@ -533,6 +544,7 @@ impl Handler {
             votes: HashMap::new(),
             creator: form.user.id,
             role_id: None,
+            dm: None,
         };
         let post = message(poll.text(false)).components(buttons(
             &poll.answers,
@@ -566,11 +578,19 @@ impl Handler {
                 poll.question
             ))
             .button(close);
-        if let Err(e) = form.user.direct_message(&ctx.http, dm).await {
-            eprintln!(
-                "could not DM {} the close button for poll {}: {e}",
-                form.user.id, poll.message
-            );
+        match form.user.direct_message(&ctx.http, dm).await {
+            Ok(dm) => {
+                let dm = doc! { "dm": [dm.channel_id.to_string(), dm.id.to_string()] };
+                self.polls
+                    .update_one(doc! { "_id": poll.message }, doc! { "$set": dm })
+                    .await?;
+            }
+            Err(e) => {
+                eprintln!(
+                    "could not DM {} the close button for poll {}: {e}",
+                    form.user.id, poll.message
+                );
+            }
         }
         Ok(())
     }
