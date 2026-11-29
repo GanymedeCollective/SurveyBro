@@ -25,11 +25,10 @@ struct Poll {
     channel: ChannelId,
     guild: GuildId,
     question: String,
-    role: String,
+    role: Option<String>,
     closes_at: i64, // unix seconds
     answers: Vec<Answer>,
-    /// voter -> index into `answers`
-    votes: HashMap<UserId, i32>,
+    votes: HashMap<String, i32>, // voter's user id -> index into `answers`
     creator: UserId,
     role_id: Option<RoleId>,
 }
@@ -53,26 +52,38 @@ impl Poll {
     }
 
     /// The poll message: question, live results, and whether it's still open.
-    fn text(&self, role: Option<RoleId>) -> String {
+    fn text(&self, closed: bool) -> String {
         let tally = self.tally();
         let total: usize = tally.iter().sum();
-        let mut s = match role {
-            Some(r) => format!(
-                "🔒 **{}**\n**This poll is closed.** Green answers got {}.\n\n",
-                self.question,
-                r.mention()
-            ),
-            None => format!(
-                "📊 **{}**\nGreen answers get the `{}` role. You can change your answer until the poll closes <t:{}:R>.\n\n",
-                self.question, self.role, self.closes_at
-            ),
+        let mut s = if closed {
+            match self.role_id {
+                Some(r) => format!(
+                    "🔒 **{}**\n**This poll is closed.** Green answers got {}.\n\n",
+                    self.question,
+                    r.mention()
+                ),
+                None => format!("🔒 **{}**\n**This poll is closed.**\n\n", self.question),
+            }
+        } else {
+            let role = match &self.role {
+                Some(r) => format!("Green answers get the `{r}` role. "),
+                None => String::new(),
+            };
+            format!(
+                "📊 **{}**\n{role}You can change your answer until the poll closes <t:{}:R>.\n\n",
+                self.question, self.closes_at
+            )
         };
         for (a, &n) in self.answers.iter().zip(&tally) {
             let pct = (n * 100).checked_div(total).unwrap_or(0);
             let filled = (pct + 5) / 10;
+            let marker = match (self.role.is_some(), a.yes) {
+                (false, _) => "",
+                (true, true) => "🟢 ",
+                (true, false) => "⚪ ",
+            };
             s += &format!(
-                "{} **{}**\n`{}{}` {n} ({pct}%)\n",
-                if a.yes { "🟢" } else { "⚪" },
+                "{marker}**{}**\n`{}{}` {n} ({pct}%)\n",
                 a.label,
                 "█".repeat(filled),
                 "░".repeat(10 - filled)
@@ -81,19 +92,64 @@ impl Poll {
         s += &format!("\n{total} vote{}", if total == 1 { "" } else { "s" });
         s
     }
+
+    /// Content that the 'details' button shows.
+    fn details(&self, viewer: UserId) -> String {
+        let mut s = format!(
+            "📋 **{}**\nCloses <t:{c}:f> (<t:{c}:R>).\n",
+            self.question,
+            c = self.closes_at
+        );
+        if let Some(r) = &self.role {
+            s += &format!("Green answers get the `{r}` role.\n");
+        }
+        let mine = self.votes.get(&viewer.to_string());
+        s += &match mine.and_then(|&a| self.answers.get(a as usize)) {
+            Some(a) => format!("Your answer: **{}**\n", a.label),
+            None => "You haven't answered yet.\n".into(),
+        };
+        for (i, a) in self.answers.iter().enumerate() {
+            let mut voters: Vec<&String> = self
+                .votes
+                .iter()
+                .filter(|&(_, &v)| v as usize == i)
+                .map(|(u, _)| u)
+                .collect();
+            voters.sort();
+            s += &format!("\n**{}** ({}): ", a.label, voters.len());
+            if voters.is_empty() {
+                s += "nobody";
+            }
+            // Leave room for the headers of the answers still to come.
+            let budget = 1950 - (self.answers.len() - i - 1) * 100;
+            for (n, u) in voters.iter().enumerate() {
+                let name = format!("<@{u}>");
+                if s.len() + name.len() + 16 > budget {
+                    s += &format!("+{} more", voters.len() - n);
+                    break;
+                }
+                if n > 0 {
+                    s += ", ";
+                }
+                s += &name;
+            }
+        }
+        s
+    }
 }
 
-/// One button per answer, 5 per row; green ones give the role.
-fn buttons(answers: &[Answer], disabled: bool) -> Vec<CreateActionRow> {
-    answers
+/// One button per answer, 5 per row; green ones give the role. Open polls also get a
+/// Details row.
+fn buttons(answers: &[Answer], disabled: bool, has_role: bool) -> Vec<CreateActionRow> {
+    let mut rows: Vec<_> = answers
         .chunks(5)
         .enumerate()
         .map(|(row, chunk)| {
             let buttons = chunk.iter().enumerate().map(|(i, a)| {
-                let style = if a.yes {
-                    ButtonStyle::Success
-                } else {
-                    ButtonStyle::Secondary
+                let style = match (has_role, a.yes) {
+                    (false, _) => ButtonStyle::Primary,
+                    (true, true) => ButtonStyle::Success,
+                    (true, false) => ButtonStyle::Secondary,
                 };
                 CreateButton::new(format!("answer:{}", row * 5 + i))
                     .label(&a.label)
@@ -102,7 +158,15 @@ fn buttons(answers: &[Answer], disabled: bool) -> Vec<CreateActionRow> {
             });
             CreateActionRow::Buttons(buttons.collect())
         })
-        .collect()
+        .collect();
+    // Gone once the poll closes: closed polls aren't kept, so there'd be nothing to show.
+    if !disabled {
+        let details = CreateButton::new("details")
+            .label("📋 Details")
+            .style(ButtonStyle::Secondary);
+        rows.push(CreateActionRow::Buttons(vec![details]));
+    }
+    rows
 }
 
 /// Builds the answer list from the two form fields, one answer per line.
@@ -121,8 +185,8 @@ fn parse_answers(yes: &str, no: &str) -> std::result::Result<Vec<Answer>, String
         .into_iter()
         .chain(lines(no, false))
         .collect();
-    if !answers.iter().any(|a| a.yes) {
-        return Err("Add at least one answer that gives the role.".into());
+    if answers.is_empty() {
+        return Err("Add at least one answer.".into());
     }
     if answers.len() > 10 {
         return Err("At most 10 answers in total.".into());
@@ -215,9 +279,10 @@ fn poll_form() -> CreateModal {
                 .max_length(300),
         ),
         CreateActionRow::InputText(
-            input(InputTextStyle::Short, "Role to give", "role")
-                .placeholder("trip")
-                .max_length(100),
+            input(InputTextStyle::Short, "Role to give (optional)", "role")
+                .placeholder("trip — leave empty for a poll without a role")
+                .max_length(100)
+                .required(false),
         ),
         CreateActionRow::InputText(
             input(
@@ -251,7 +316,7 @@ fn poll_form() -> CreateModal {
 /// Contents of the `/poll` triggered modal after being validated.
 struct PollInput {
     question: String,
-    role: String,
+    role: Option<String>,
     closes_at: i64,
     answers: Vec<Answer>,
 }
@@ -265,15 +330,19 @@ fn validate_form<Tz: TimeZone>(
     if question.is_empty() {
         return Err("The question can't be empty.".into());
     }
-    let role = field(form, "role");
-    if role.is_empty() {
-        return Err("The role name can't be empty.".into());
+    let role = Some(field(form, "role"))
+        .filter(|r| !r.is_empty())
+        .map(String::from);
+    let closes_at = parse_close(field(form, "closes"), now)?;
+    let answers = parse_answers(field(form, "yes"), field(form, "no"))?;
+    if role.is_some() && !answers.iter().any(|a| a.yes) {
+        return Err("Add at least one answer that gives the role.".into());
     }
     Ok(PollInput {
         question: question.into(),
-        role: role.into(),
-        closes_at: parse_close(field(form, "closes"), now)?,
-        answers: parse_answers(field(form, "yes"), field(form, "no"))?,
+        role,
+        closes_at,
+        answers,
     })
 }
 
@@ -302,7 +371,7 @@ async fn vote(
         .answers
         .get(answer as usize)
         .map_or("", |a| a.label.as_str());
-    Ok(Some(match poll.votes.get(&user) {
+    Ok(Some(match poll.votes.get(&user.to_string()) {
         Some(&prev) if prev == answer => format!("You already answered **{label}**."),
         Some(_) => format!("Changed your answer to **{label}**."),
         None => format!("You answered **{label}**."),
@@ -337,7 +406,7 @@ async fn close_poll(http: &Http, polls: &Collection<Poll>, id: i64) -> BoxResult
     let Some(poll) = claim(polls, id).await? else {
         return Ok(());
     };
-    let result = finish_close(http, polls, &poll).await;
+    let result = finish_close(http, polls, poll).await;
     if result.is_err() {
         polls
             .update_one(doc! { "_id": id }, doc! { "$set": { "closing": false } })
@@ -346,54 +415,64 @@ async fn close_poll(http: &Http, polls: &Collection<Poll>, id: i64) -> BoxResult
     result
 }
 
-async fn finish_close(http: &Http, polls: &Collection<Poll>, poll: &Poll) -> BoxResult<()> {
+async fn finish_close(http: &Http, polls: &Collection<Poll>, mut poll: Poll) -> BoxResult<()> {
     let id = poll.message;
     let guild = poll.guild;
-    let role = match poll.role_id {
-        Some(r) => r,
-        None => {
-            let role = guild
-                .create_role(http, EditRole::new().name(&poll.role))
-                .await?;
-            polls
-                .update_one(
-                    doc! { "_id": id },
-                    doc! { "$set": { "role_id": role.id.to_string() } },
-                )
-                .await?;
-            role.id
-        }
-    };
     let mut given = 0;
-    for (&user, &answer) in &poll.votes {
-        if !poll.answers.get(answer as usize).is_some_and(|a| a.yes) {
-            continue;
-        }
-        given += 1;
-        if let Err(e) = http
-            .add_member_role(guild, user, role, Some("survey-bro poll"))
-            .await
-        {
-            eprintln!("could not give role to {user}: {e}");
+    if let Some(name) = &poll.role {
+        let role = match poll.role_id {
+            Some(r) => r,
+            None => {
+                let role = guild.create_role(http, EditRole::new().name(name)).await?;
+                polls
+                    .update_one(
+                        doc! { "_id": id },
+                        doc! { "$set": { "role_id": role.id.to_string() } },
+                    )
+                    .await?;
+                role.id
+            }
+        };
+        poll.role_id = Some(role);
+        for (user, &answer) in &poll.votes {
+            if !poll.answers.get(answer as usize).is_some_and(|a| a.yes) {
+                continue;
+            }
+            let Ok(user) = user.parse::<u64>().map(UserId::new) else {
+                continue;
+            };
+            given += 1;
+            if let Err(e) = http
+                .add_member_role(guild, user, role, Some("survey-bro poll"))
+                .await
+            {
+                eprintln!("could not give role to {user}: {e}");
+            }
         }
     }
 
     let channel = poll.channel;
     let message = MessageId::new(id as u64);
     let edit = EditMessage::new()
-        .content(poll.text(Some(role)))
-        .components(buttons(&poll.answers, true));
+        .content(poll.text(true))
+        .components(buttons(&poll.answers, true, poll.role.is_some()));
     {
         let _edits = POLL_EDITS.lock().await;
         channel.edit_message(http, message, edit).await?;
     }
 
+    let roles_given = match poll.role_id {
+        Some(r) => format!(
+            " {given} {} got {}.",
+            if given == 1 { "person" } else { "people" },
+            r.mention()
+        ),
+        None => String::new(),
+    };
     let announce = CreateMessage::new()
         .content(format!(
-            "🔒 The poll **{}** has closed! {given} {} got {}.",
-            poll.question,
-            if given == 1 { "person" } else { "people" },
-            role.mention()
+            "🔒 The poll **{}** has closed!{roles_given}",
+            poll.question
         ))
         .reference_message((channel, message))
         .allowed_mentions(CreateAllowedMentions::new());
@@ -409,7 +488,7 @@ struct Handler {
 
 impl Handler {
     async fn start_poll(&self, ctx: &Context, form: &ModalInteraction) -> BoxResult<()> {
-        // TODO: maybe only all this command for people who can manage roles?
+        // TODO: maybe only allow this command for people who can manage roles?
         let refuse = |text: String| {
             let msg = message(text).ephemeral(true);
             form.create_response(&ctx.http, CreateInteractionResponse::Message(msg))
@@ -433,7 +512,11 @@ impl Handler {
             creator: form.user.id,
             role_id: None,
         };
-        let post = message(poll.text(None)).components(buttons(&poll.answers, false));
+        let post = message(poll.text(false)).components(buttons(
+            &poll.answers,
+            false,
+            poll.role.is_some(),
+        ));
         form.create_response(&ctx.http, CreateInteractionResponse::Message(post))
             .await?;
         let msg = form.get_response(&ctx.http).await?;
@@ -451,10 +534,14 @@ impl Handler {
             .label("Close poll now")
             .style(ButtonStyle::Danger);
         let link = message_link(poll.guild, poll.channel, poll.message);
+        let early = match &poll.role {
+            Some(r) => format!("Close it early and hand out the `{r}` role:"),
+            None => "Close it early:".into(),
+        };
         let dm = CreateMessage::new()
             .content(format!(
-                "Your poll **{}** is open: {link}\nClose it early and hand out the `{}` role:",
-                poll.question, poll.role
+                "Your poll **{}** is open: {link}\n{early}",
+                poll.question
             ))
             .button(close);
         if let Err(e) = form.user.direct_message(&ctx.http, dm).await {
@@ -472,7 +559,7 @@ impl Handler {
         let Some(poll) = self.polls.find_one(open).await? else {
             return Ok(());
         };
-        let edit = EditInteractionResponse::new().content(poll.text(None));
+        let edit = EditInteractionResponse::new().content(poll.text(false));
         c.edit_response(&ctx.http, edit).await?;
         Ok(())
     }
@@ -501,6 +588,24 @@ impl Handler {
                 return Err(e.into());
             }
         }
+        Ok(())
+    }
+
+    /// Answers the Details button with a message only the clicker sees.
+    async fn show_details(&self, ctx: &Context, c: &ComponentInteraction) -> BoxResult<()> {
+        let poll = self
+            .polls
+            .find_one(doc! { "_id": c.message.id.get() as i64 })
+            .await?;
+        let text = match poll {
+            Some(p) => p.details(c.user.id),
+            None => "This poll is closed.".into(),
+        };
+        let msg = message(text)
+            .ephemeral(true)
+            .allowed_mentions(CreateAllowedMentions::new());
+        c.create_response(&ctx.http, CreateInteractionResponse::Message(msg))
+            .await?;
         Ok(())
     }
 
@@ -546,11 +651,18 @@ impl Handler {
 impl EventHandler for Handler {
     async fn ready(&self, ctx: Context, ready: Ready) {
         let cmd = CreateCommand::new("poll").description(
-            "Create a poll; people who pick certain answers get a role when it closes",
+            "Create a poll, optionally giving a role to people who pick certain answers",
         );
         match Command::create_global_command(&ctx.http, cmd).await {
             Ok(_) => println!("{} ready, /poll registered", ready.user.name),
             Err(e) => eprintln!("failed to register /poll: {e}"),
+        }
+
+        // `ready` fires again on every reconnect; resuming polls must only happen once,
+        // or it could release a close that's still running.
+        static RESUMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if RESUMED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
         }
 
         if let Err(e) = self
@@ -612,6 +724,11 @@ impl EventHandler for Handler {
                 };
                 if let Err(e) = self.on_vote(&ctx, &c, answer).await {
                     eprintln!("vote failed: {e}");
+                }
+            }
+            Interaction::Component(c) if c.data.custom_id == "details" => {
+                if let Err(e) = self.show_details(&ctx, &c).await {
+                    eprintln!("showing poll details failed: {e}");
                 }
             }
             Interaction::Component(c) if c.data.custom_id.starts_with("close:") => {
