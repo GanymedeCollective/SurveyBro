@@ -423,7 +423,9 @@ async fn finish_close(http: &Http, polls: &Collection<Poll>, mut poll: Poll) -> 
         let role = match poll.role_id {
             Some(r) => r,
             None => {
-                let role = guild.create_role(http, EditRole::new().name(name)).await?;
+                let role = guild
+                    .create_role(http, EditRole::new().name(name).mentionable(true))
+                    .await?;
                 polls
                     .update_one(
                         doc! { "_id": id },
