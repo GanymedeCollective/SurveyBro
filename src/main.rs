@@ -70,7 +70,7 @@ impl Poll {
                 None => String::new(),
             };
             format!(
-                "📊 **{}**\n{role}You can change your answer until the poll closes <t:{}:R>.\n\n",
+                "📊 **{}**\n{role}Click your answer again to remove it. You can change it until the poll closes <t:{}:R>.\n\n",
                 self.question, self.closes_at
             )
         };
@@ -350,6 +350,27 @@ fn message(text: impl Into<String>) -> CreateInteractionResponseMessage {
     CreateInteractionResponseMessage::new().content(text)
 }
 
+/// Unmakes the user's vote.
+async fn unmake_vote(
+    polls: &Collection<Poll>,
+    message: i64,
+    user: UserId,
+) -> mongodb::error::Result<String> {
+    let result = polls
+        .update_one(
+            doc! { "_id": message, "closing": { "$ne": true } },
+            doc! { "$unset": { format!("votes.{user}"): "" } },
+        )
+        .await?;
+
+    Ok(if result.matched_count == 1 {
+        "Removed your answer."
+    } else {
+        "This poll is closing, your answer stays."
+    }
+    .into())
+}
+
 /// Records (or changes) a user's answer. Returns the reply for the voter, or `None` if
 /// the poll is closed.
 async fn vote(
@@ -372,7 +393,7 @@ async fn vote(
         .get(answer as usize)
         .map_or("", |a| a.label.as_str());
     Ok(Some(match poll.votes.get(&user.to_string()) {
-        Some(&prev) if prev == answer => format!("You already answered **{label}**."),
+        Some(&prev) if prev == answer => unmake_vote(polls, message, user).await?,
         Some(_) => format!("Changed your answer to **{label}**."),
         None => format!("You answered **{label}**."),
     }))
